@@ -4832,6 +4832,44 @@ impl VieNeuEngine {
         Ok(join_audio_chunks(&wavs, sr, &gaps))
     }
 
+    /// Synthesizes pre-computed IPA phonemes directly (bypassing built-in G2P),
+    /// enabling external pedagogical phoneme steering (e.g. SGK `/ʒ/` Token 322).
+    pub fn infer_phonemes_with_voice(
+        &mut self,
+        phonemes: &str,
+        speaker_emb: &[f32],
+        ref_codes: Option<&[Vec<i64>]>,
+        nano_style: Option<&[Vec<f32>]>,
+        params: &SynthParams,
+        is_cloning: bool,
+        rng: &mut StdRng,
+    ) -> Result<Vec<f32>, String> {
+        let ph = phonemes.trim();
+        if ph.is_empty() {
+            return Ok(Vec::new());
+        }
+        if matches!(self.core, EngineCore::OnnxNano { .. }) {
+            let owned_style = match nano_style {
+                Some(s) => s.to_vec(),
+                None => self.resolve_nano_style_fallback(speaker_emb)?,
+            };
+            return match &mut self.core {
+                EngineCore::OnnxNano { nano } => nano.infer_chunk(
+                    ph,
+                    speaker_emb,
+                    &owned_style,
+                    params.nano_steps,
+                    params.nano_cfg,
+                    params.nano_sway,
+                    params.nano_speed,
+                    rng,
+                ),
+                _ => unreachable!(),
+            };
+        }
+        self.infer_phoneme_chunk(ph, speaker_emb, ref_codes, params, is_cloning, rng)
+    }
+
     /// Low-latency native streaming synthesis (Pure-Rust Candle `MossStreamSession`,
     /// ONNX `decode_step`, or chunk-level streaming on `v3-Nano`).
     pub fn infer_stream_text<F>(

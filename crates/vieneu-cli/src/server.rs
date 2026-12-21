@@ -115,6 +115,7 @@ struct G2pChunkInfo {
 enum EngineCmd {
     SynthesizeBatch {
         text: String,
+        phonemes: Option<String>,
         voice: String,
         custom_profile: Option<VoiceProfile>,
         params: SynthParams,
@@ -123,6 +124,7 @@ enum EngineCmd {
     },
     SynthesizeStream {
         text: String,
+        phonemes: Option<String>,
         voice: String,
         custom_profile: Option<VoiceProfile>,
         params: SynthParams,
@@ -265,6 +267,7 @@ fn spawn_engine_worker(
                     }
                     EngineCmd::SynthesizeBatch {
                         text,
+                        phonemes,
                         voice,
                         custom_profile,
                         params,
@@ -276,6 +279,7 @@ fn spawn_engine_worker(
                                 handle_batch(
                                     engine,
                                     &text,
+                                    phonemes.as_deref(),
                                     &voice,
                                     custom_profile.as_ref(),
                                     &params,
@@ -287,6 +291,7 @@ fn spawn_engine_worker(
                     }
                     EngineCmd::SynthesizeStream {
                         text,
+                        phonemes,
                         voice,
                         custom_profile,
                         params,
@@ -297,6 +302,7 @@ fn spawn_engine_worker(
                         Ok(engine) => handle_stream(
                             engine,
                             &text,
+                            phonemes.as_deref(),
                             &voice,
                             custom_profile.as_ref(),
                             &params,
@@ -458,6 +464,7 @@ fn make_rng(seed: Option<u64>) -> StdRng {
 fn handle_batch(
     engine: &mut VieNeuEngine,
     text: &str,
+    phonemes: Option<&str>,
     voice: &str,
     custom_profile: Option<&VoiceProfile>,
     params: &SynthParams,
@@ -468,15 +475,27 @@ fn handle_batch(
     let sr = engine.sample_rate();
     let mut rng = make_rng(seed);
     let started = Instant::now();
-    let mut wav = engine.infer_text_with_voice(
-        text,
-        &spk_emb,
-        ref_codes.as_deref(),
-        nano_style.as_deref(),
-        params,
-        is_cloning,
-        &mut rng,
-    )?;
+    let mut wav = if let Some(ph) = phonemes {
+        engine.infer_phonemes_with_voice(
+            ph,
+            &spk_emb,
+            ref_codes.as_deref(),
+            nano_style.as_deref(),
+            params,
+            is_cloning,
+            &mut rng,
+        )?
+    } else {
+        engine.infer_text_with_voice(
+            text,
+            &spk_emb,
+            ref_codes.as_deref(),
+            nano_style.as_deref(),
+            params,
+            is_cloning,
+            &mut rng,
+        )?
+    };
     let synth_ms = started.elapsed().as_millis() as u64;
     normalize_peak(&mut wav);
     let seconds = wav.len() as f64 / sr as f64;
@@ -549,6 +568,7 @@ fn samples_to_pcm16_bytes(samples: &[f32]) -> Vec<u8> {
 fn handle_stream(
     engine: &mut VieNeuEngine,
     text: &str,
+    phonemes: Option<&str>,
     voice: &str,
     custom_profile: Option<&VoiceProfile>,
     params: &SynthParams,
@@ -556,7 +576,7 @@ fn handle_stream(
     wav_header: bool,
     chunk_tx: &mpsc::Sender<Result<Bytes, String>>,
 ) {
-    let (spk_emb, ref_codes, nano_style, _) =
+    let (spk_emb, ref_codes, nano_style, is_cloning) =
         match resolve_emb_and_codes(engine, voice, custom_profile) {
             Ok(v) => v,
             Err(e) => {
@@ -572,23 +592,46 @@ fn handle_stream(
         }
     }
     let mut rng = make_rng(seed);
-    let res = engine.infer_stream_text_with_voice(
-        text,
-        &spk_emb,
-        ref_codes.as_deref(),
-        nano_style.as_deref(),
-        params,
-        &mut rng,
-        |chunk| {
-            if chunk.is_empty() {
-                return Ok(());
-            }
-            let pcm = samples_to_pcm16_bytes(chunk);
-            chunk_tx
-                .blocking_send(Ok(Bytes::from(pcm)))
-                .map_err(|_| "Client disconnected".to_string())
-        },
-    );
+    let res = if let Some(ph) = phonemes {
+        engine
+            .infer_phonemes_with_voice(
+                ph,
+                &spk_emb,
+                ref_codes.as_deref(),
+                nano_style.as_deref(),
+                params,
+                is_cloning,
+                &mut rng,
+            )
+            .and_then(|mut wav| {
+                if wav.is_empty() {
+                    return Ok(());
+                }
+                normalize_peak(&mut wav);
+                let pcm = samples_to_pcm16_bytes(&wav);
+                chunk_tx
+                    .blocking_send(Ok(Bytes::from(pcm)))
+                    .map_err(|_| "Client disconnected".to_string())
+            })
+    } else {
+        engine.infer_stream_text_with_voice(
+            text,
+            &spk_emb,
+            ref_codes.as_deref(),
+            nano_style.as_deref(),
+            params,
+            &mut rng,
+            |chunk| {
+                if chunk.is_empty() {
+                    return Ok(());
+                }
+                let pcm = samples_to_pcm16_bytes(chunk);
+                chunk_tx
+                    .blocking_send(Ok(Bytes::from(pcm)))
+                    .map_err(|_| "Client disconnected".to_string())
+            },
+        )
+    };
     if let Err(e) = res {
         let _ = chunk_tx.blocking_send(Err(e));
     }
@@ -1043,7 +1086,11 @@ async fn handle_voice_get(
 struct SpeechRequest {
     #[allow(dead_code)]
     model: Option<String>,
+    #[serde(default)]
     input: String,
+    /// Optional pre-computed IPA phonemes (e.g. pedagogical SGK steering).
+    /// When non-empty, bypasses built-in text->G2P and runs acoustic synthesis directly.
+    phonemes: Option<String>,
     voice: Option<String>,
     response_format: Option<String>,
     stream: Option<bool>,
@@ -1081,9 +1128,19 @@ async fn handle_audio_speech(
     Json(req): Json<SpeechRequest>,
 ) -> Response {
     let text = req.input.trim().to_string();
-    if text.is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "Trường `input` không được để trống.");
+    let phonemes = req
+        .phonemes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if text.is_empty() && phonemes.is_none() {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "Trường `input` hoặc `phonemes` không được để trống.",
+        );
     }
+    let input_mode = if phonemes.is_some() { "phonemes" } else { "text" };
     let voice = req
         .voice
         .as_deref()
@@ -1111,6 +1168,7 @@ async fn handle_audio_speech(
         let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, String>>(16);
         let cmd = EngineCmd::SynthesizeStream {
             text,
+            phonemes,
             voice,
             custom_profile,
             params,
@@ -1142,6 +1200,10 @@ async fn handle_audio_speech(
             resp.headers_mut()
                 .insert(HeaderName::from_static("x-backend"), val);
         }
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-input-mode"),
+            HeaderValue::from_static(input_mode),
+        );
         resp.headers_mut().extend(notices);
         return resp;
     }
@@ -1151,6 +1213,7 @@ async fn handle_audio_speech(
         .tx
         .send(EngineCmd::SynthesizeBatch {
             text,
+            phonemes,
             voice,
             custom_profile,
             params,
@@ -1189,6 +1252,10 @@ async fn handle_audio_speech(
                 .map(|v| h.insert(HeaderName::from_static("x-rtf"), v));
             let _ = HeaderValue::from_str(&state.meta.backend_label)
                 .map(|v| h.insert(HeaderName::from_static("x-backend"), v));
+            h.insert(
+                HeaderName::from_static("x-input-mode"),
+                HeaderValue::from_static(input_mode),
+            );
             h.extend(notices);
             resp
         }
@@ -2092,5 +2159,77 @@ mod tests {
         assert_eq!(val["idle_timeout_secs"], 0);
 
         handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_audio_speech_accepts_presteered_phonemes() {
+        use tower::ServiceExt;
+
+        let loaded_flag = Arc::new(AtomicBool::new(true));
+        let (tx, mut rx) = mpsc::channel::<EngineCmd>(4);
+        let app = build_router(mock_state_with_tx(None, 20, loaded_flag, tx));
+
+        // 1. Empty input + empty phonemes -> 400
+        let bad = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"input":"   "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Phonemes-only request (no input required) -> dispatched with Some(phonemes) + X-Input-Mode: phonemes
+        let worker = tokio::spawn(async move {
+            if let Some(EngineCmd::SynthesizeBatch {
+                text,
+                phonemes,
+                voice,
+                seed,
+                reply,
+                ..
+            }) = rx.recv().await
+            {
+                assert_eq!(text, "");
+                assert_eq!(phonemes.as_deref(), Some("mˈo6t ˈzəː2 hˈɔ6k."));
+                assert_eq!(voice, "Mai Anh");
+                assert_eq!(seed, Some(42));
+                let _ = reply.send(Ok(SpeechOutput {
+                    wav_samples: vec![0.0; 480],
+                    sample_rate: VOICE_SAMPLE_RATE,
+                    synth_ms: 12,
+                    seconds: 0.01,
+                    rtf: 1.2,
+                    secs_score: None,
+                }));
+            } else {
+                panic!("expected SynthesizeBatch command");
+            }
+        });
+
+        let ok = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"phonemes":"mˈo6t ˈzəː2 hˈɔ6k.","voice":"Mai Anh","seed":42,"response_format":"wav"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.headers().get("x-input-mode").and_then(|v| v.to_str().ok()),
+            Some("phonemes")
+        );
+        worker.await.unwrap();
     }
 }
